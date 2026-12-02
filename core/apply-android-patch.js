@@ -10,8 +10,9 @@
 //  lib/Utils/validate-connection.js
 //    getUserAgent(): Android -> platform ANDROID, device 'Android' (osVersion/osBuildNumber stay '0.1',
 //                    real Android versions break the handshake with a 516 stream error)
-//    getClientPayload(): no webInfo for Android
+//    getClientPayload(): no webInfo for Android (pairing); the login re-adds it
 //    getPlatformType('Android') -> ANDROID_PHONE (16)   -> DeviceProps.platformType in generateRegistrationNode
+//    generateLoginNode(): post-pairing LOGIN uses Mac identity (env WA_LOGIN_PLATFORM=macos|web|same, default macos)
 //  lib/Socket/socket.js  requestPairingCode()
 //    companion_platform_id      -> Chrome (1)  (resolved from browser[0] for Android)
 //    companion_platform_display -> "Chrome (Android)" (browser[0] (browser[1]) for Android)
@@ -55,7 +56,24 @@ const PATCHES = [
     to: () => `device: ${tagOf('UADEVICE')} (${CFG_ANDROID} ? 'Android' : 'Desktop'),`,
   },
   {
-    tag: 'WEBINFO', dir: UTILS, soft: true, name: 'no webInfo for Android',
+    // Registration (pairing) declares Android; the LOGIN after pairing keeps the proven Mac/web identity.
+    // v39 logged in as Android too and WhatsApp answered 401 "cco" right after pairing.
+    tag: 'LOGINFIX', dir: UTILS, name: 'login payload keeps the Mac identity (registration stays Android)',
+    re: /(generateLoginNode\s*=\s*\([^)]*\)\s*=>\s*\{[\s\S]*?)\.\.\.getClientPayload\(config\)/,
+    to: (m, pre) => `${tagOf('LOGINFIX')}\n` + m.replace(/\.\.\.getClientPayload\(config\)$/, '...__aljinLoginPayload(getClientPayload(config), config)'),
+    append: `\n${tagOf('LOGINFIX')}\nfunction __aljinLoginPayload(p, config) {\n` +
+      `  const mode = String(process.env.WA_LOGIN_PLATFORM || 'macos').toLowerCase();\n` +
+      `  if (mode === 'same' || !/android/i.test(String(config?.browser?.[1]))) return p;\n` +
+      `  const P = proto.ClientPayload.UserAgent.Platform;\n` +
+      `  const ua = { ...p.userAgent };\n` +
+      `  if (mode === 'web') { ua.platform = P.WEB; ua.device = 'Desktop'; }\n` +
+      `  else { ua.platform = P.MACOS; ua.device = 'Mac'; ua.osVersion = '14.0.0'; }\n` +
+      `  return { ...p, userAgent: ua, webInfo: p.webInfo || { webSubPlatform: proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER } };\n}\n`,
+  },
+  {
+    // Registration must NOT carry webInfo for Android: with it WhatsApp answered 516 before the code was
+    // even accepted (v40 test). v39 omitted it and pairing worked. The LOGIN adds webInfo back (LOGINFIX).
+    tag: 'WEBINFO', dir: UTILS, soft: true, name: 'no webInfo in the pairing payload for Android',
     re: /payload\.webInfo\s*=\s*getWebInfo\(config\)\s*;/,
     already: /if\s*\(\s*!\s*config\.browser\[1\][^)]*android[^)]*\)\s*\{\s*payload\.webInfo/i,
     to: () => `${tagOf('WEBINFO')}\n    if (!(${CFG_ANDROID})) {\n        payload.webInfo = getWebInfo(config);\n    }`,
@@ -128,7 +146,9 @@ function main() {
     }
     const backup = `${file}.android.orig`;
     if (!fs.existsSync(backup)) fs.writeFileSync(backup, src);
-    fs.writeFileSync(file, src.replace(p.re, (m) => p.to(m)));
+    let out = src.replace(p.re, (m, ...g) => p.to(m, ...g));
+    if (p.append) out += p.append;
+    fs.writeFileSync(file, out);
     applied++;
     say(`applied  ${p.name}`);
   }
