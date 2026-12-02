@@ -25,7 +25,7 @@ import './core/bootstrap-env.js'; // MUST stay first: pins the main data folder 
 import { DEVICE_BROWSER, checkIdentityDrift } from './core/wa-identity.js';
 import { attachViewOnceFanoutHook } from './lib/viewonce.js';
 import './core/limiter.js';        // CPU/RAM governor — must load before any module that spawns processes
-import makeWASocket, {
+import makeWASocketRaw, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
@@ -35,6 +35,8 @@ import makeWASocket, {
   delay,
   jidNormalizedUser
 } from '@whiskeysockets/baileys';
+import { applyAndroidCompanionPatch } from './core/baileys-android-patch.js';
+const makeWASocket = applyAndroidCompanionPatch(makeWASocketRaw);
 import { Boom } from '@hapi/boom';
 import NodeCache from '@cacheable/node-cache';
 import pino from 'pino';
