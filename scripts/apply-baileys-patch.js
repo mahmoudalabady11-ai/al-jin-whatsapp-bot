@@ -1,6 +1,9 @@
 // ─────────────────────────────────────────────
 // Al-Jin · scripts/apply-baileys-patch.js
-// Applies a tiny, reversible fix to the installed Baileys (7.0.0-rc.14):
+// Applies a tiny, reversible fix ONLY to the legacy Baileys 7.0.0-rc.14 build.
+// On Baileys 7.1.x (current: 7.1.1) this script does nothing — the upstream file was rewritten, so the
+// rc.14 replacement must never be copied over it. Kept so old installs can still --revert.
+// The fix it applied on rc.14:
 //   decrypt retry with the stanza's alternate LID/PN identity
 //   (backport of WhiskeySockets/Baileys PR #2763 — fixes "Waiting for this message"
 //   on the bot's own phone caused by LID↔PN session mismatches).
@@ -48,7 +51,7 @@ function main() {
   const isPrevRevision = text.includes(OLD_MARKER);
 
   if (!/^7\.0\.0-rc\.?14$/.test(version)) {
-    return say(`Baileys ${version || 'unknown'} is not 7.0.0-rc.14 — skipped (newer versions may already include the fix).`);
+    return say(`Baileys ${version || 'unknown'} is not 7.0.0-rc.14 — nothing to patch (rc.14-only patch; stock upstream file kept).`);
   }
   if (!isPrevRevision && sha(current) !== ORIGINAL_SHA256) {
     return say('installed file differs from the known rc.14 original — skipped to stay safe.');
