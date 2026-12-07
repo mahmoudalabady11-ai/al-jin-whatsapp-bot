@@ -1,13 +1,8 @@
- // core/baileys-android-patch.js
+// core/baileys-android-patch.js
 import { proto } from '@whiskeysockets/baileys';
 
 // ---- Configuration ----
 const IS_BUSINESS = process.env.WA_BUSINESS_ACCOUNT === '1' || process.env.WA_BUSINESS_ACCOUNT === 'true';
-
-// EXPERIMENT (default OFF): register the device as a real Android companion, keep every LOGIN on the Mac identity.
-// WhatsApp only delivers the media of view-once messages to Android companions (Baileys #2930 / PR #2201).
-// Needs a fresh pairing. If the login after pairing is rejected (401 -> "logged out"), unset it and re-pair.
-const ANDROID_REGISTRATION = process.env.WA_ANDROID_REGISTRATION === '1' || process.env.WA_ANDROID_REGISTRATION === 'true';
 
 // Platform enum values
 const PLATFORM = {
@@ -41,30 +36,17 @@ proto.ClientPayload.fromObject = function patchedClientPayloadFromObject(object)
     if (object) {
       const targetPlatform = IS_BUSINESS ? PLATFORM.SMB_ANDROID : PLATFORM.MACOS;
       
-      // A registration (pairing) payload carries devicePairingData; a login payload does not.
-      const isRegistration = !!object.devicePairingData;
+      if (object.userAgent) {
+        object.userAgent.platform = targetPlatform;
+        object.userAgent.device = IS_BUSINESS ? 'Android' : 'Mac';
+        object.userAgent.osVersion = IS_BUSINESS ? '14' : '14.0.0';
+      }
 
-      if (ANDROID_REGISTRATION && isRegistration && !IS_BUSINESS) {
-        const P = proto.ClientPayload.UserAgent?.Platform;
-        if (object.userAgent) {
-          object.userAgent.platform = P?.ANDROID ?? 0;
-          object.userAgent.device = 'Android';
-          object.userAgent.osVersion = '14';
-        }
-        delete object.webInfo;   // v39: the phone accepted the code only without webInfo for an Android registration
-        console.log('[android-patch] registering as an Android companion (WA_ANDROID_REGISTRATION=1)');
-      } else {
-        if (object.userAgent) {
-          object.userAgent.platform = targetPlatform;
-          object.userAgent.device = IS_BUSINESS ? 'Android' : 'Mac';
-          object.userAgent.osVersion = IS_BUSINESS ? '14' : '14.0.0';
-        }
-        // webInfo must be present even for Android browser strings
-        if (!object.webInfo) {
-          object.webInfo = {
-            webSubPlatform: proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER,
-          };
-        }
+      // webInfo must be present even for Android browser strings
+      if (!object.webInfo) {
+        object.webInfo = {
+          webSubPlatform: proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER,
+        };
       }
     }
   } catch (e) {
