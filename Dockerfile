@@ -22,8 +22,8 @@ COPY . .
 # Create directories for persistent data (session, state, vault)
 RUN mkdir -p /app/instances
 
-# The WhatsApp login (session), settings and state live in instances/ — mount it as a volume
-VOLUME ["/app/instances"]
+# The WhatsApp login (session), settings and state live in /app/instances.
+# Persist it by attaching a Railway Volume mounted at /app/instances (VOLUME is not supported on Railway).
 
 # Keep RSS small: fewer glibc malloc arenas, return freed memory early
 ENV MALLOC_ARENA_MAX=2
