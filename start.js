@@ -23,7 +23,7 @@ for (const k of Object.keys(process.env)) {
 
 import './core/bootstrap-env.js'; // MUST stay first: pins the main data folder for every launch method
 import { DEVICE_BROWSER, checkIdentityDrift } from './core/wa-identity.js';
-import { attachViewOnceFanoutHook } from './lib/viewonce.js';
+import { attachViewOnceFanoutHook, hasViewOnceWrapper, findViewOnceMedia } from './lib/viewonce.js';
 import './core/limiter.js';        // CPU/RAM governor — must load before any module that spawns processes
 import makeWASocketRaw, {
   makeCacheableSignalKeyStore,
@@ -32,7 +32,9 @@ import makeWASocketRaw, {
   Browsers,
   BufferJSON,
   delay,
-  jidNormalizedUser
+  jidNormalizedUser,
+  downloadContentFromMessage,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import { applyAndroidCompanionPatch } from './core/baileys-android-patch.js';
 const makeWASocket = applyAndroidCompanionPatch(makeWASocketRaw);
@@ -101,6 +103,12 @@ const bold   = s => dye(1, s);
 const MESSAGE_STORE_MAX = Number(process.env.WRAITH_MSG_STORE_MAX || 1200);
 const MESSAGE_STORE_TTL_MS = Number(process.env.WRAITH_MSG_STORE_TTL_H || 12) * 60 * 60 * 1000;
 
+// ── View-once cache (per session) ──
+// Media for view-once messages is downloaded the moment the message arrives and stored here.
+// `.vv` handlers can then call `session.recallViewOnce(id)` to get the buffer instantly.
+// Entries are promises — awaiting them waits for the download if it's still in flight.
+const VIEW_ONCE_CACHE_MAX = Number(process.env.WRAITH_VIEW_ONCE_CACHE_MAX || 50);
+
 // Baileys version is looked up once and shared by every session.
 let versionPromise = null;
 function baileysVersion() {
@@ -109,6 +117,62 @@ function baileysVersion() {
     setTimeout(() => { versionPromise = null; }, 6 * 3600 * 1000).unref?.();
   }
   return versionPromise;
+}
+
+// ── VIEW-ONCE pre-cache helpers ─────────────────────────────────────────────
+// Download view-once media the moment it arrives, before any plugin sees the message.
+// Uses stream-first download (proven by the forensic run that successfully decrypted 55KB).
+// Returns { buffer, mimetype, nodeType, caption } on success, null on stub/failure.
+async function cacheViewOnceBuffer(sock, msg, rt) {
+  try {
+    const media = findViewOnceMedia(msg.message, { onlyViewOnce: true });
+    if (!media) {
+      console.log(rt.tag, yellow(`[view-once] stub ${msg.key.id}`));
+      return null;
+    }
+    const { node, type, contentKey } = media;
+    if (!node?.mediaKey || !node?.url) {
+      console.log(rt.tag, yellow(`[view-once] stub ${msg.key.id} (no mediaKey/url)`));
+      return null;
+    }
+
+    let buffer = null;
+    // PATH 1 — stream (works on the current WhatsApp wire format)
+    try {
+      const stream = await downloadContentFromMessage(node, type);
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      buffer = Buffer.concat(chunks);
+    } catch (e) {
+      console.log(rt.tag, yellow(`[view-once] stream failed ${msg.key.id}: ${e?.message}`));
+    }
+    // PATH 2 — downloadMediaMessage (fallback)
+    if (!buffer && node.mediaKey) {
+      try {
+        buffer = await downloadMediaMessage(
+          { key: msg.key, message: { [contentKey]: node } },
+          'buffer', {},
+          { reuploadRequest: sock.updateMediaMessage }
+        );
+      } catch (e) {
+        console.log(rt.tag, red(`[view-once] all downloads failed ${msg.key.id}: ${e?.message}`));
+      }
+    }
+    if (!buffer || !buffer.length) return null;
+
+    const result = {
+      buffer,
+      mimetype: node.mimetype || 'application/octet-stream',
+      nodeType: contentKey,
+      caption: node.caption || '',
+      at: Date.now(),
+    };
+    console.log(rt.tag, green(`[view-once] cached ${msg.key.id} (${buffer.length}b ${result.mimetype})`));
+    return result;
+  } catch (e) {
+    console.log(rt.tag, red(`[view-once] failed ${msg.key.id}: ${e?.message}`));
+    return null;
+  }
 }
 
 // ── one runtime object per session ───────────────────────────────────────────
@@ -128,6 +192,7 @@ function makeRuntime(id, number) {
     sock: null,
     saveCreds: null,
     store: new Map(),
+    viewOnceCache: new Map(),   // msgId → Promise<{buffer, mimetype, nodeType, caption} | null>
     storeDirty: false,
     groupCache: new NodeCache({ stdTTL: 5 * 60, checkperiod: 120, useClones: false }),
     retryCache: new NodeCache({ stdTTL: 10 * 60, checkperiod: 120, useClones: false }),
@@ -343,7 +408,8 @@ async function ignite(rt) {
       version,
       logger: log,
       printQRInTerminal: false,
-      browser: DEVICE_BROWSER,
+      // browser: NOT set here. applyAndroidCompanionPatch picks it from creds.registered
+      //          (Safari on fresh, Chrome/Android on registered).
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, log) },
       getMessage: async (key) => getPollMessage(key?.id) || getRemembered(rt, key?.id),
       cachedGroupMetadata: async (jid) => rt.groupCache.get(jid),
@@ -365,6 +431,14 @@ async function ignite(rt) {
     try { attachViewOnceFanoutHook(sock, { alreadySeen: (id) => !!getRemembered(rt, id) || rt.voStubSeen?.has(id), log: (m) => console.log(tag, grey(`[view-once] ${m}`)) }); } catch (e) { console.error('[view-once hook]', e?.message || e); }
     // lets modules (e.g. .setsession) recall a message the bot saw/sent when WhatsApp did not attach the quoted copy
     session.recallMessage = (id) => getRemembered(rt, id);
+    // lets `.vv` handlers get the pre-cached view-once buffer instantly.
+    //   returns Promise<{ buffer, mimetype, nodeType, caption } | null>
+    //   if download is still in-flight, awaits it; returns null if the message was a stub.
+    session.recallViewOnce = async (id) => {
+      const p = rt.viewOnceCache.get(id);
+      if (!p) return null;
+      try { return await p; } catch { return null; }
+    };
     session.recallLatestDocument = (pred) => {
       const list = [...rt.store.entries()].reverse();
       for (const [id, rec] of list) {
@@ -534,6 +608,23 @@ async function ignite(rt) {
       if (rt.stopped) return;
       trace('messages.upsert', { session: rt.id, type: u.type, count: u.messages?.length });
       for (const m of u.messages || []) rememberMessage(rt, m);
+
+      // ── VIEW-ONCE pre-cache (BEFORE anything else touches the message) ──
+      // Fire-and-forget download. The promise is stored in rt.viewOnceCache so `.vv` can await it.
+      for (const m of u.messages || []) {
+        try {
+          if (m?.message && m?.key?.id && hasViewOnceWrapper(m.message)) {
+            if (!rt.viewOnceCache.has(m.key.id)) {
+              rt.viewOnceCache.set(m.key.id, cacheViewOnceBuffer(sock, m, rt));
+              // Keep cache small
+              while (rt.viewOnceCache.size > VIEW_ONCE_CACHE_MAX) {
+                rt.viewOnceCache.delete(rt.viewOnceCache.keys().next().value);
+              }
+            }
+          }
+        } catch (e) { console.error(rt.tag, red('[view-once:precache]'), e?.message); }
+      }
+
       for (const m of u.messages || []) {
         if (m?.message?.pollUpdateMessage) handlePollMessage(sock, m).catch((e) => console.error('[poll:upsert]', e.message));
       }
