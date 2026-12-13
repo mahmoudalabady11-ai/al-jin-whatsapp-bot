@@ -14,7 +14,7 @@ import { cacheChannelFromMessage } from './core/jid-resolver.js';
 import { getPrefix, getReplyMode, setReplyMode } from './core/settings.js';
 import { isOwner, primeSenderIdentity } from './core/identity.js';
 import { CONFIG } from './config.js';
-import { perSession } from './core/context.js';
+import { perSession, getSession } from './core/context.js';
 import { reqlocationCommand, handleIncomingLocation } from './modules/location.js';
 import { WAMessageStubType } from '@whiskeysockets/baileys';
 import { extractInteractiveResponse, matchChoice, matchQuotedCta, ctaReplyText, ctaFromInteractiveResponse } from './lib/buttons.js';
@@ -286,6 +286,7 @@ function getEphotoList() {
 // ─────────────────────────────────────────────
 const CRITICAL_COMMANDS = new Set([
   'ghost', 'peek', 'lurk', 'schedule', 'disappearing', 'hddp', 'fulldp',
+  'vv', 'viewonce',
   'kick', 'add', 'promote', 'demote',
   'antilink', 'antispam', 'antisticker',
   'presence', 'activity',
@@ -398,7 +399,7 @@ function plainText(msg) {
   return '';
 }
 
-const processedCommands = perSession(() => new Set());   // the same message id can reach several sessions
+const processedCommands = perSession(() => new Set());
 function markCommandProcessed(msgId) {
   if (!msgId) return false;
   if (processedCommands.has(msgId)) return true;
@@ -407,7 +408,7 @@ function markCommandProcessed(msgId) {
   return false;
 }
 
-const voDelivered = new Set();   // ids of messages that arrived with real content (cancels the stub placeholder)
+const voDelivered = new Set();
 
 export async function dispatch(sock, update, sessionId = 'main') {
   await attachBackground(sock);
@@ -415,10 +416,8 @@ export async function dispatch(sock, update, sessionId = 'main') {
 
   for (const msg of update.messages || []) {
     if (!msg?.message) {
-      // view-once stub (no media delivered) → placeholder instead of a silent drop
       try {
         if (isViewOnceStub(msg)) {
-          // 1) ask the phone to send the media again  2) only if nothing real arrives in time, show the placeholder
           const sid = msg.key?.id;
           requestViewOnceResend(sock, msg.key, (m) => console.log(`[view-once] ${m}`));
           setTimeout(() => {
@@ -434,7 +433,6 @@ export async function dispatch(sock, update, sessionId = 'main') {
       const chat = msg.key.remoteJid;
       if (!chat) continue;
 
-      // Resolve LID senders (owners / secondary owners / developer) first
       await primeSenderIdentity(sock, msg);
 
       try { trackActivity(chat, msg, plainText(msg)); } catch (e) { console.error('[router] trackActivity', e.message); }
@@ -505,7 +503,6 @@ export async function dispatch(sock, update, sessionId = 'main') {
       const msgSender = msg.key.participant || msg.key.remoteJid;
       const senderIsOwner = msg.key.fromMe || isOwner(msgSender);
 
-      // A tapped link / copy / call button that WhatsApp reports back as an interactive response: do what the button is for.
       try {
         const tapped = ctaFromInteractiveResponse(msg);
         if (tapped) { await sock.sendMessage(chat, { text: ctaReplyText(tapped) }, { quoted: msg }); continue; }
@@ -516,7 +513,6 @@ export async function dispatch(sock, update, sessionId = 'main') {
         const chosenId = matchChoice(chat, msgSender, text, ctxInfo?.stanzaId || null, ctxInfo?.quotedMessage || null);
         if (chosenId) text = chosenId.startsWith(prefix) ? chosenId : `${prefix}${chosenId}`;
         else {
-          // Reply (or a tap reported as text) on a message with link / copy / call buttons → perform that button.
           try {
             const cta = matchQuotedCta(ctxInfo?.quotedMessage || null, text, ctxInfo?.stanzaId || null);
             if (cta) { await sock.sendMessage(chat, { text: ctaReplyText(cta) }, { quoted: msg }); continue; }
@@ -533,7 +529,7 @@ export async function dispatch(sock, update, sessionId = 'main') {
       let verb = (firstSpace === -1 ? withoutPrefix : withoutPrefix.slice(0, firstSpace)).toLowerCase();
       let rest = firstSpace === -1 ? [] : withoutPrefix.slice(firstSpace + 1).trim().split(/\s+/);
       try {
-        const al = xResolveAlias(verb, rest);   // owner-defined aliases (.setcmd)
+        const al = xResolveAlias(verb, rest);
         if (al) { verb = al.verb; rest = al.args; }
       } catch {}
 
@@ -570,7 +566,7 @@ export async function dispatch(sock, update, sessionId = 'main') {
         'githubdiff', 'urban', 'slang', 'gali', 'waveform', '8d', 'bassboost', 'robot', 'vocal', 'hd', 'enhance',
         'channelinfo', 'unit', 'commandcount', 'meme', 'gclone', 'revoke', 'gshield', 'fakereply',
         'antipromote', 'antidemote', 'purge', 'antibot', 'warn', 'warns', 'resetwarns', 'privacy', 'stealfull',
-        'hddp', 'fulldp',
+        'hddp', 'fulldp', 'vv', 'viewonce',
         'tagallnoadmin', 'hidetagnoadmin', 'apk', 'betaapk', 'mobileinfo', 'laptopinfo',
         'igzip', 'igstory', 'igsearch', 'igprofile', 'jin', 'jincreate',
         'gpt', 'claude', 'grok', 'deepseek', 'kimi',
@@ -578,16 +574,13 @@ export async function dispatch(sock, update, sessionId = 'main') {
         'jindl', 'jinvideo', 'jinytsearch', 'jinimage', 'jinai', 'jinapk',
       ]);
 
-      // 1) Every command starts with 🧞‍♂️ initial reaction
       await reactMsg(sock, chat, msg.key, EMOJIS.INITIAL);
 
-      // 2) Transition to command category emoji (🔍, 📥, 📤, 🎵, 📸, 🎥, ⏳)
       const categoryEmoji = getCommandCategoryEmoji(verb);
       await reactMsg(sock, chat, msg.key, categoryEmoji);
 
       const csock = sock;
 
-      // CPU / RAM limits (.cpulimit / .ramlimit): wait here while the bot is over budget.
       if (!LIMITER_EXEMPT.has(verb)) { try { await limiterGate(); } catch {} }
 
       if (EPHOTO_LIST.includes(verb) && verb !== 'textmaker') {
@@ -642,8 +635,6 @@ export async function dispatch(sock, update, sessionId = 'main') {
         continue;
       }
 
-      // Handlers in modules manage their final state (☑ or ❌) when handling long operations / errors.
-      // For general commands, default success reaction is set if no uncaught error occurs.
       let cmdFailed = false;
 
       try {
@@ -689,6 +680,72 @@ export async function dispatch(sock, update, sessionId = 'main') {
             else await wpCommand(csock, chat, msg, rest);
             break;
           case 'dp': await dpCommand(csock, chat, msg, rest); break;
+
+          // ── View-once retrieval ──
+          case 'vv':
+          case 'viewonce': {
+            if (!senderIsOwner) { await csock.sendMessage(chat, { text: '⛔ Owner only.' }, { quoted: msg }); break; }
+            const ctx = msg.message?.extendedTextMessage?.contextInfo
+                     || msg.message?.imageMessage?.contextInfo
+                     || msg.message?.videoMessage?.contextInfo
+                     || msg.message?.audioMessage?.contextInfo;
+            const quotedId = ctx?.stanzaId;
+            const quotedMsg = ctx?.quotedMessage;
+            if (!quotedId || !quotedMsg) {
+              await csock.sendMessage(chat, { text: '❌ Reply to a view-once message with .vv' }, { quoted: msg });
+              break;
+            }
+
+            // Path 1 — pre-cached buffer (start.js downloads the moment the message arrives)
+            let cached = null;
+            try {
+              const sess = getSession(sessionId);
+              cached = await sess?.recallViewOnce?.(quotedId);
+            } catch (e) { console.error('[vv:recall]', e.message); }
+
+            if (cached?.buffer?.length) {
+              const payload = cached.nodeType === 'imageMessage'
+                ? { image: cached.buffer, caption: cached.caption || '' }
+                : /video/.test(cached.nodeType || '')
+                  ? { video: cached.buffer, caption: cached.caption || '' }
+                  : cached.nodeType === 'audioMessage'
+                    ? { audio: cached.buffer, mimetype: cached.mimetype || 'audio/ogg; codecs=opus' }
+                    : { document: cached.buffer, mimetype: cached.mimetype, fileName: 'viewonce.bin' };
+              await csock.sendMessage(chat, payload, { quoted: msg });
+              break;
+            }
+
+            // Path 2 — download directly from the quoted message
+            try {
+              const { downloadMediaMessage } = await import('@whiskeysockets/baileys');
+              const buf = await downloadMediaMessage(
+                {
+                  key: { remoteJid: chat, id: quotedId, fromMe: false, participant: ctx?.participant },
+                  message: quotedMsg,
+                },
+                'buffer', {},
+                { reuploadRequest: csock.updateMediaMessage }
+              );
+              if (!buf?.length) throw new Error('empty buffer');
+              const inner = quotedMsg.viewOnceMessageV2?.message
+                         || quotedMsg.viewOnceMessage?.message
+                         || quotedMsg.viewOnceMessageV2Extension?.message
+                         || quotedMsg;
+              if (inner.imageMessage) {
+                await csock.sendMessage(chat, { image: buf, caption: inner.imageMessage.caption || '' }, { quoted: msg });
+              } else if (inner.videoMessage) {
+                await csock.sendMessage(chat, { video: buf, caption: inner.videoMessage.caption || '' }, { quoted: msg });
+              } else if (inner.audioMessage) {
+                await csock.sendMessage(chat, { audio: buf, mimetype: inner.audioMessage.mimetype || 'audio/ogg; codecs=opus', ptt: !!inner.audioMessage.ptt }, { quoted: msg });
+              } else {
+                await csock.sendMessage(chat, { document: buf, mimetype: 'application/octet-stream' }, { quoted: msg });
+              }
+            } catch (e) {
+              await csock.sendMessage(chat, { text: `❌ Media unavailable: ${e.message}` }, { quoted: msg });
+            }
+            break;
+          }
+
           case 'hddp': {
             const isGroup = chat.endsWith('@g.us');
             const target = isGroup ? chat : csock.user?.id;
@@ -707,8 +764,8 @@ export async function dispatch(sock, update, sessionId = 'main') {
           case 'video': await ytvCommand(csock, chat, msg, rest); break;
           case 'ytdl': await ytdlCommand(csock, chat, msg, rest); break;
           case 'gd':
-          case 'gdrive': await gdCommand(csock, chat, msg, rest); break;   // .gd <google drive link>
-          case 'upload': await uploadCommand(csock, chat, msg, rest); break;   // .upload (reply to a file) → public link
+          case 'gdrive': await gdCommand(csock, chat, msg, rest); break;
+          case 'upload': await uploadCommand(csock, chat, msg, rest); break;
           case 'disappearing': await disappearingCommand(csock, chat, msg, rest); break;
           case 'dl':
           case 'download': await dlCommand(csock, chat, msg, rest); break;
@@ -723,8 +780,8 @@ export async function dispatch(sock, update, sessionId = 'main') {
           case 'threads': await threadsCommand(csock, chat, msg, rest); break;
           case 'reddit': await redditCommand(csock, chat, msg, rest); break;
           case 'youtube':
-          case 'yt': await ytvCommand(csock, chat, msg, rest); break;      // .yt <query/url> → video
-          case 'yta': await ytaCommand(csock, chat, msg, rest); break;     // .yta <query/url> → top 5 → quality → audio
+          case 'yt': await ytvCommand(csock, chat, msg, rest); break;
+          case 'yta': await ytaCommand(csock, chat, msg, rest); break;
           case 'textmaker': await textmakerCommand(csock, chat, msg, rest); break;
           case 'gemini': await geminiCommand(csock, chat, msg, rest); break;
           case 'scholar':
