@@ -1,42 +1,49 @@
-// core/baileys-android-patch.js — TESTED WORKING VERSION
+// core/baileys-android-patch.js — FIXED (was: import BA from → now: import * as BA)
 // ================================================================================================
-// Stock Baileys 7.1.1 CAN decrypt view-once. Proven by /home/container/stock-vv-test.mjs
-// which saved a 55,074-byte JPEG on 2026-12-13.
+// The previous version used `import BA from '@whiskeysockets/baileys'` which gets makeWASocket
+// (the default export, a function) instead of the module namespace. That made BA.Browsers and
+// BA.proto undefined, causing pickBrowser() to throw silently inside the wrapper's try/catch.
+// Net result: wrapper returned the unwrapped socket and identity stayed Safari.
 //
-// Key discoveries from that test:
-//   1. Browsers.androidPhone() does NOT exist in stock Baileys — only Browsers.android()
-//   2. Browsers.android('Chrome') returns ["Chrome","Android",""] — an empty third element
-//   3. Browsers.android produces platform=0 (ANDROID) but device=Desktop — we fix device via proto hook
-//   4. WhatsApp only checks the LOGIN user-agent for view-once fanout, not DeviceProps
-//   5. creds.platform must be 'android' after registration — stock Baileys leaves it unset
+// Fix: `import * as BA from '@whiskeysockets/baileys'` to get the full namespace.
 // ================================================================================================
 
-import BA from '@whiskeysockets/baileys';
+import * as BA from '@whiskeysockets/baileys';
 
 const proto = BA.proto || BA.default?.proto;
-const { Browsers } = BA;
+const Browsers = BA.Browsers || BA.default?.Browsers;
+
+// Prove the module loaded correctly — this prints once at import, so you'll see it in the log
+console.log(
+  `[android-ua] module loaded — Browsers=${Browsers ? 'yes' : 'NO!'} proto=${proto ? 'yes' : 'NO!'} ` +
+  `macOS=${typeof Browsers?.macOS} android=${typeof Browsers?.android} androidPhone=${typeof Browsers?.androidPhone}`
+);
 
 const dbg = (...a) => { if (process.env.WA_PATCH_DEBUG) console.error('[android-patch]', ...a); };
 const off = (v) => ['0', 'false', 'off'].includes(String(v).toLowerCase());
 const ENABLED = !off(process.env.WA_UA_ANDROID ?? '1');
 
 // ── Browser tuple per connect ────────────────────────────────────────────────────────────────────
-// Fresh pair: Safari (proven — Android at pairing gives 516)
-// After registration: Android (proven — matches stablebail's wire payload)
+// Fresh pair → Safari (proven; Android at pairing → 516)
+// After registration → Android (proven; matches stablebail's wire payload)
 function pickBrowser(registered) {
-  if (!registered) return Browsers.macOS('Safari');
-  if (typeof Browsers.android === 'function') return Browsers.android('Chrome');
-  return ['Chrome', 'Android', '15'];   // manual fallback if .android is missing
+  if (!registered) {
+    if (typeof Browsers?.macOS === 'function') return Browsers.macOS('Safari');
+    return ['Safari', 'Mac OS', '10.15.7'];
+  }
+  if (typeof Browsers?.androidPhone === 'function') return Browsers.androidPhone('Chrome'); // stablebail
+  if (typeof Browsers?.android === 'function') return Browsers.android('Chrome');           // stock 7.1.1
+  return ['Chrome', 'Android', '15'];
 }
 
 // ── Proto hook: force device='Android' on LOGIN only ─────────────────────────────────────────────
-// Browsers.android gives platform=0 but device=Desktop — the login stanza needs device='Android'.
+// Browsers.android gives platform=0 but device=Desktop — need device='Android' for the login stanza.
 // Registration must stay Safari (platform=14, device=Desktop) or the server returns 516.
 let hasRegistered = false;
 
 function setupProtoHooks() {
   if (!proto?.ClientPayload?.fromObject) {
-    dbg('ClientPayload.fromObject missing — proto hook skipped');
+    console.log('[android-ua] proto.ClientPayload.fromObject missing — UA hook NOT installed (identity will not switch)');
     return;
   }
   const origFrom = proto.ClientPayload.fromObject;
@@ -46,22 +53,26 @@ function setupProtoHooks() {
       if (!isReg && hasRegistered && obj?.userAgent) {
         const before = `platform=${obj.userAgent.platform} device=${obj.userAgent.device} os=${obj.userAgent.osVersion}`;
         obj.userAgent.platform = 0;              // ANDROID
-        obj.userAgent.device = 'Android';        // ← the fix for Browsers.android's Desktop bug
+        obj.userAgent.device = 'Android';        // ← fixes Browsers.android's Desktop bug
         obj.userAgent.osVersion = '0.1';
         obj.userAgent.osBuildNumber = '0.1';
         delete obj.webInfo;
         console.log(`[android-ua] login payload: ${before} → platform=0(ANDROID) device=Android os=0.1 (webInfo removed)`);
       }
-    } catch (e) { dbg('ClientPayload:', e?.message); }
+    } catch (e) {
+      console.log('[android-ua] proto hook error:', e?.message);
+    }
     return origFrom.call(this, obj);
   };
+  console.log('[android-ua] proto.ClientPayload.fromObject hook installed');
 }
 
 setupProtoHooks();
 
-// ── Wrapper: swaps browser tuple per connect ─────────────────────────────────────────────────────
+// ── Wrapper ──────────────────────────────────────────────────────────────────────────────────────
 function applyAndroidCompanionPatch(makeWASocket) {
   return function patchedMakeWASocket(config) {
+    console.log(`[android-ua] wrapper invoked, ENABLED=${ENABLED}, registered=${!!(config?.auth?.creds?.registered)}`);
     let cfg = config;
     try {
       if (ENABLED && config) {
@@ -73,7 +84,10 @@ function applyAndroidCompanionPatch(makeWASocket) {
         const v = (process.env.WA_VERSION || '').split(',').map(Number);
         if (v.length === 3 && v.every(Number.isFinite)) cfg.version = v;
       }
-    } catch (e) { dbg('wrapper:', e?.message); cfg = config; }
+    } catch (e) {
+      console.log('[android-ua] wrapper error:', e?.message);   // ← NO SILENT SWALLOW
+      cfg = config;
+    }
     return makeWASocket(cfg);
   };
 }
