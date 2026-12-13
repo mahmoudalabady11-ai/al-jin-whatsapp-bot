@@ -1,3 +1,11 @@
+
+Search within code
+ 
+‎ytdlp.js‎
++171
+Lines changed: 171 additions & 0 deletions
+Original file line number	Diff line number	Diff line change
+@@ -0,0 +1,171 @@
 // ─────────────────────────────────────────────
 // Al-Jin · lib/ytdlp.js
 // ytdlp-nodejs utility wrapper using ffmpeg-static
@@ -8,34 +16,28 @@ import { YtDlp } from 'ytdlp-nodejs';
 import { ffmpegPath, ffmpegDir } from './ffmpeg-resolver.js';
 import { getCookiesFilePath } from '../modules/ytcookies.js';
 import { ytdlpSizeArgs } from '../core/limits.js';
-
 const DATA_ROOT = process.env.WRAITH_DATA_DIR || process.cwd();
 const TMP_DIR = path.resolve(DATA_ROOT, 'data', 'tmp', 'wraith-ytdlp');
 fs.mkdirSync(TMP_DIR, { recursive: true });
 const CACHE_DIR = path.resolve(DATA_ROOT, 'data', 'ytdlp-cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
-
 // Ensure process temporary environment points to project data storage
 if (!process.env.TMPDIR || process.env.TMPDIR.startsWith('/tmp')) {
   process.env.TMPDIR = TMP_DIR;
   process.env.TEMP = TMP_DIR;
   process.env.TMP = TMP_DIR;
 }
-
 export const ytdlp = new YtDlp({
   ffmpegPath: ffmpegDir || ffmpegPath,
 });
-
 export function getTmpDir() {
   fs.mkdirSync(TMP_DIR, { recursive: true });
   return TMP_DIR;
 }
-
 // YouTube now needs a JS runtime (deno/node) to solve its signature challenge.
 // Node is already running this bot, so tell yt-dlp to use it, and let it fetch
 // the challenge-solver script (EJS) from GitHub.
 const MODERN_ARGS = ['--js-runtimes', process.versions.bun ? 'bun' : 'node', '--remote-components', 'ejs:github'];
-
 export function configureDownload(dl, outputDir = getTmpDir(), { modern = true } = {}) {
   fs.mkdirSync(outputDir, { recursive: true });
   if (dl?.extraArgs) {
@@ -55,7 +57,6 @@ export function configureDownload(dl, outputDir = getTmpDir(), { modern = true }
   }
   return dl;
 }
-
 export function cleanFile(filePath) {
   try {
     if (!filePath) return;
@@ -76,7 +77,6 @@ export function cleanFile(filePath) {
     }
   } catch {}
 }
-
 export function cleanPrefix(prefix, dir = getTmpDir()) {
   try {
     if (!prefix || !fs.existsSync(dir)) return;
@@ -101,7 +101,6 @@ export function cleanPrefix(prefix, dir = getTmpDir()) {
     }, 1000);
   } catch {}
 }
-
 export function cleanOldTmpFiles(maxAgeMs = 3 * 60 * 1000) {
   try {
     if (!fs.existsSync(TMP_DIR)) return;
@@ -117,7 +116,6 @@ export function cleanOldTmpFiles(maxAgeMs = 3 * 60 * 1000) {
     }
   } catch {}
 }
-
 // Find the finished file when the library doesn't report a usable path.
 // Ignores yt-dlp's un-merged fragments (name.f137.mp4 / name.f140.m4a) — picking
 // one of those is what produced "audio only + black screen" videos.
@@ -136,7 +134,6 @@ export function pickFile(res, dir, prefix) {
     return pool[0] || null;
   } catch { return null; }
 }
-
 /**
  * Run one yt-dlp download. `build(dl)` adds the format/output options and
  * returns the builder. If the installed yt-dlp is too old to know the new

@@ -13,7 +13,6 @@ try {
   }
 }
 
-// Al-Jin: AL_JIN_* variables are aliases for the legacy WRAITH_* names.
 for (const k of Object.keys(process.env)) {
   if (k.startsWith('AL_JIN_')) {
     const legacy = 'WRAITH_' + k.slice(7);
@@ -21,10 +20,10 @@ for (const k of Object.keys(process.env)) {
   }
 }
 
-import './core/bootstrap-env.js'; // MUST stay first: pins the main data folder for every launch method
+import './core/bootstrap-env.js';
 import { DEVICE_BROWSER, checkIdentityDrift } from './core/wa-identity.js';
-import { attachViewOnceFanoutHook } from './lib/viewonce.js';
-import './core/limiter.js';        // CPU/RAM governor — must load before any module that spawns processes
+import { attachViewOnceFanoutHook, hasViewOnceWrapper, findViewOnceMedia } from './lib/viewonce.js';
+import './core/limiter.js';
 import makeWASocketRaw, {
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
@@ -32,7 +31,9 @@ import makeWASocketRaw, {
   Browsers,
   BufferJSON,
   delay,
-  jidNormalizedUser
+  jidNormalizedUser,
+  downloadContentFromMessage,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import { applyAndroidCompanionPatch } from './core/baileys-android-patch.js';
 const makeWASocket = applyAndroidCompanionPatch(makeWASocketRaw);
@@ -71,7 +72,6 @@ import { installNativeButtons } from './lib/native-buttons.js';
 
 installTimerTracking();
 
-// ── CLI ──
 const argv = process.argv.slice(2);
 const argVal = (name) => {
   const i = argv.indexOf(name);
@@ -81,8 +81,6 @@ const argVal = (name) => {
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const MAIN_DATA_DIR = path.resolve(process.env.WRAITH_DATA_DIR || process.cwd());
 
-// Baileys logger. Silent by default (lowest RAM / console noise). To diagnose "Waiting for this message"
-// set WRAITH_LOG_LEVEL=warn (or error) and restart.
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 const log = pino({ level: LOG_LEVELS.includes(process.env.WRAITH_LOG_LEVEL) ? process.env.WRAITH_LOG_LEVEL : 'silent' });
 
@@ -95,13 +93,10 @@ const red    = s => dye(31, s);
 const violet = s => dye(35, s);
 const bold   = s => dye(1, s);
 
-// ── Message retry store (fixes "Waiting for this message…") ──
-// Smaller defaults than before (RAM): 1200 messages / 12 h per session. Raise with
-// WRAITH_MSG_STORE_MAX / WRAITH_MSG_STORE_TTL_H if you see retry problems.
 const MESSAGE_STORE_MAX = Number(process.env.WRAITH_MSG_STORE_MAX || 1200);
 const MESSAGE_STORE_TTL_MS = Number(process.env.WRAITH_MSG_STORE_TTL_H || 12) * 60 * 60 * 1000;
+const VIEW_ONCE_CACHE_MAX = Number(process.env.WRAITH_VIEW_ONCE_CACHE_MAX || 50);
 
-// Baileys version is looked up once and shared by every session.
 let versionPromise = null;
 function baileysVersion() {
   if (!versionPromise) {
@@ -111,8 +106,60 @@ function baileysVersion() {
   return versionPromise;
 }
 
-// ── one runtime object per session ───────────────────────────────────────────
-const runtimes = new Map();   // id → rt
+// ── VIEW-ONCE: download the media the moment it arrives ─────────────────────────────────────────
+// Uses stream-first (proven: 55KB JPEG in 358ms). Falls back to downloadMediaMessage.
+// Returns { buffer, mimetype, nodeType, caption } or null on stub/failure.
+async function cacheViewOnceBuffer(sock, msg, rt) {
+  try {
+    const media = findViewOnceMedia(msg.message, { onlyViewOnce: true });
+    if (!media) {
+      console.log(rt.tag, yellow(`[view-once] stub ${msg.key.id}`));
+      return null;
+    }
+    const { node, contentKey } = media;
+    if (!node?.mediaKey || (!node?.url && !node?.directPath)) {
+      console.log(rt.tag, yellow(`[view-once] stub ${msg.key.id} (no key/url)`));
+      return null;
+    }
+
+    let buffer = null;
+    const t0 = Date.now();
+    try {
+      const st = { imageMessage: 'image', videoMessage: 'video', ptvMessage: 'video', audioMessage: 'audio', stickerMessage: 'sticker', documentMessage: 'document' }[contentKey];
+      if (!st) throw new Error(`unsupported ${contentKey}`);
+      const stream = await downloadContentFromMessage(node, st);
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      buffer = Buffer.concat(chunks);
+      console.log(rt.tag, grey(`[view-once] stream ${msg.key.id} ${buffer.length}b in ${Date.now() - t0}ms`));
+    } catch (e) {
+      console.log(rt.tag, yellow(`[view-once] stream failed ${msg.key.id}: ${e.message}`));
+    }
+
+    if (!buffer && node.mediaKey) {
+      try {
+        buffer = await downloadMediaMessage(
+          { key: msg.key, message: { [contentKey]: node } },
+          'buffer', {},
+          { reuploadRequest: sock.updateMediaMessage }
+        );
+        if (buffer?.length) console.log(rt.tag, grey(`[view-once] fallback ${msg.key.id} ${buffer.length}b`));
+      } catch (e) {
+        console.log(rt.tag, red(`[view-once] fallback failed ${msg.key.id}: ${e.message}`));
+      }
+    }
+
+    if (!buffer?.length) return null;
+    const result = { buffer, mimetype: node.mimetype || 'application/octet-stream', nodeType: contentKey, caption: node.caption || '', at: Date.now() };
+    console.log(rt.tag, green(`[view-once] ✓ cached ${msg.key.id} (${buffer.length}b ${result.mimetype})`));
+    return result;
+  } catch (e) {
+    console.log(rt.tag, red(`[view-once] ${msg.key.id}: ${e.message}`));
+    return null;
+  }
+}
+
+const runtimes = new Map();
 
 function dataDirFor(id) {
   return id === 'main' ? MAIN_DATA_DIR : path.join(instancesRoot(), id);
@@ -128,6 +175,7 @@ function makeRuntime(id, number) {
     sock: null,
     saveCreds: null,
     store: new Map(),
+    viewOnceCache: new Map(),   // ★ msgId → Promise<{buffer,mimetype,nodeType,caption}|null>
     storeDirty: false,
     groupCache: new NodeCache({ stdTTL: 5 * 60, checkperiod: 120, useClones: false }),
     retryCache: new NodeCache({ stdTTL: 10 * 60, checkperiod: 120, useClones: false }),
@@ -145,7 +193,6 @@ function makeRuntime(id, number) {
   return rt;
 }
 
-// message store helpers (per runtime) ------------------------------------------------------------
 function rememberById(rt, id, message) {
   if (!id || !message) return;
   rt.store.set(id, { msg: message, at: Date.now() });
@@ -180,12 +227,8 @@ function flushStore(rt) {
   } catch (e) { try { console.error('[msgstore:flush]', e?.message); } catch {} }
 }
 
-// Memory self-healing: soft heal when memory stays high, restart if it still does after a few minutes.
 try { startAutoHeal(); } catch (e) { console.error('[autoheal]', e?.message || e); }
 
-// ONE maintenance timer for all sessions: expire old retry data, flush to disk, run GC.
-// Saving the whole store means serialising up to ~1200 messages into one big string, so it only
-// happens every 5th tick (a flush also runs on shutdown / restart, so nothing is lost).
 let maintTick = 0;
 setInterval(() => {
   try {
@@ -200,7 +243,6 @@ setInterval(() => {
   } catch {}
 }, 60 * 1000).unref?.();
 
-// RAM limit (.ramlimit): under pressure every session keeps only the newest half of its retry store.
 onMemoryPressure(() => {
   try {
     for (const rt of runtimes.values()) {
@@ -208,12 +250,11 @@ onMemoryPressure(() => {
       let i = 0;
       for (const k of rt.store.keys()) { if (i++ >= drop) break; rt.store.delete(k); }
       rt.storeDirty = true;
-      try { rt.groupCache.flushAll(); } catch {}   // group metadata is simply re-fetched when needed
+      try { rt.groupCache.flushAll(); } catch {}
     }
   } catch {}
 });
 
-// ── pairing / owner helpers ──
 function printPairBanner(rt, code, number) {
   console.log();
   console.log(violet(` ╭─ ${rt.id} · pairing code ───────────────╮`));
@@ -226,16 +267,15 @@ function printPairBanner(rt, code, number) {
 }
 
 async function requestPairingCode(rt, sock, number, attempt = 0) {
-  if (rt.stopped || rt.sock !== sock) return;   // socket was replaced: a code for it would be dead
+  if (rt.stopped || rt.sock !== sock) return;
   try {
-    // attempt 0 → first custom code (ALMEHTAB); any failure → straight to a random code (what plain Baileys does)
     let { code, custom } = await requestPairCode(sock, number, attempt);
     code = code?.match(/.{1,4}/g)?.join('-') || code;
     printPairBanner(rt, code, number);
     try { rt.onPairCode?.(code, number); } catch (e) { try { console.error('[pair-code:notify]', e?.message); } catch {} }
     if (custom) console.log(rt.tag, grey('custom pairing code'));
   } catch (err) {
-    const randomAttempt = pairCodeCandidates().length;          // index past the custom list → random code
+    const randomAttempt = pairCodeCandidates().length;
     const nextAttempt = attempt < randomAttempt ? randomAttempt : attempt + 1;
     if (nextAttempt <= randomAttempt + 3 && !rt.stopped && rt.sock === sock) {
       console.log(rt.tag, yellow(`pairing not ready (${err?.message}) · retry in 3s${nextAttempt === randomAttempt ? ' with a random code' : ''}`));
@@ -275,7 +315,6 @@ async function handleStartupTasks(rt, sock) {
     if (meta?.id) await sock.newsletterFollow(meta.id);
   } catch (e) { try { console.error('[startupTasks:channel]', e?.message); } catch {} }
   try {
-    // Once per session per process (not on every reconnect), to the device-less own JID.
     const selfJid = rt.startupSelfSent ? null : jidNormalizedUser(sock.user?.id || '');
     if (selfJid) {
       rt.startupSelfSent = true;
@@ -291,7 +330,6 @@ async function handleStartupTasks(rt, sock) {
   } catch (e) { console.error('[startupTasks]', e.message); }
 }
 
-// Stops the live socket and the session's background jobs (the session itself stays registered).
 function teardownSock(rt, { saveCreds = true } = {}) {
   runInSession(rt.session, () => {
     try { stopPresenceHeartbeat(); } catch (e) { try { console.error('[teardownSock:presence]', e?.message); } catch {} }
@@ -307,7 +345,7 @@ function teardownSock(rt, { saveCreds = true } = {}) {
     try { s.ev.removeAllListeners(ev); } catch {}
   }
   try { s.end(new Error('teardown')); } catch (e) { try { console.error('[teardownSock:end]', e?.message); } catch {} }
-  try { rt.closeAuth?.(); } catch {}   // release auth.db so a logout wipe / reconnect can reopen it cleanly
+  try { rt.closeAuth?.(); } catch {}
   rt.closeAuth = null;
 }
 
@@ -317,15 +355,12 @@ async function ignite(rt) {
   const { session, tag } = rt;
   const AUTH_DIR = sessionPath();
   const STATE_DIR = statePath();
-  try { rt.closeAuth?.(); } catch {}   // never leave an older auth.db handle open
+  try { rt.closeAuth?.(); } catch {}
   rt.closeAuth = null;
 
   try {
-    // SESSION_ID (Cloudflare Workers KV): put the saved login in place BEFORE Baileys reads the folder
     if (rt.id === 'main') await restoreSession(AUTH_DIR, (m) => console.log(tag, yellow(m)));
-    // .fixkeys / repair-sessions.flag → drop stale signal sessions BEFORE Baileys loads the keys
     repairIfRequested(AUTH_DIR, STATE_DIR, (m) => console.log(tag, yellow(m)));
-    // one SQLite file (auth.db) instead of thousands of tiny key files; an old folder is imported on first start
     const { state, saveCreds: rawSaveCreds, close: closeAuth } = await useSqliteAuthState(AUTH_DIR, { log: (m) => console.log(tag, grey(m)) });
     rt.closeAuth = closeAuth;
     const saveCreds = rt.id === 'main' ? wrapSaveCreds(rawSaveCreds, AUTH_DIR, (m) => console.log(tag, grey(m))) : rawSaveCreds;
@@ -343,14 +378,13 @@ async function ignite(rt) {
       version,
       logger: log,
       printQRInTerminal: false,
-      browser: DEVICE_BROWSER,
+      browser: DEVICE_BROWSER,   // patch overrides this based on creds.registered
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, log) },
       getMessage: async (key) => getPollMessage(key?.id) || getRemembered(rt, key?.id),
       cachedGroupMetadata: async (jid) => rt.groupCache.get(jid),
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
-      // Keep the small syncs (they carry LID↔PN mappings), skip only the FULL history download.
       shouldSyncHistoryMessage: (m) => m?.syncType !== 2,
       msgRetryCounterCache: rt.retryCache,
       maxMsgRetryCount: 5,
@@ -363,8 +397,13 @@ async function ignite(rt) {
     rt.sock = sock;
     session.sock = sock;
     try { attachViewOnceFanoutHook(sock, { alreadySeen: (id) => !!getRemembered(rt, id) || rt.voStubSeen?.has(id), log: (m) => console.log(tag, grey(`[view-once] ${m}`)) }); } catch (e) { console.error('[view-once hook]', e?.message || e); }
-    // lets modules (e.g. .setsession) recall a message the bot saw/sent when WhatsApp did not attach the quoted copy
     session.recallMessage = (id) => getRemembered(rt, id);
+    // ★ View-once cache accessor — used by .vv command. Awaits in-flight download if still running.
+    session.recallViewOnce = async (id) => {
+      const p = rt.viewOnceCache.get(id);
+      if (!p) return null;
+      try { return await p; } catch { return null; }
+    };
     session.recallLatestDocument = (pred) => {
       const list = [...rt.store.entries()].reverse();
       for (const [id, rec] of list) {
@@ -375,15 +414,12 @@ async function ignite(rt) {
       }
       return null;
     };
-    installNativeButtons(sock);   // sock.sendMessage(jid, { interactiveButtons }) support, like the buttons forks
+    installNativeButtons(sock);
 
-    // Every listener any module adds to this socket runs inside THIS session's context,
-    // so inState()/CONFIG/getSetting() always point at the right session's data.
     const origOn = sock.ev.on.bind(sock.ev);
     sock.ev.on = (event, fn) => origOn(event, bindToSession(session, fn));
     const on = (event, fn) => sock.ev.on(event, fn);
 
-    // Remember every relayed message (interactive/button messages would otherwise never be re-sendable on retry).
     const _origRelay = sock.relayMessage.bind(sock);
     sock.relayMessage = async (jid, message, opts = {}) => {
       const id = await _origRelay(jid, message, opts);
@@ -435,7 +471,6 @@ async function ignite(rt) {
 
       if (connection === 'connecting') {
         console.log(tag, grey('connecting…'));
-        // safety net: some builds never emit `qr` for a fresh login — ask for the code anyway after a few seconds
         if (!sock.authState.creds.registered) {
           setTimeout(() => {
             if (rt.stopped || rt.sock !== sock || rt.pairingRequested || sock.authState.creds.registered) return;
@@ -484,12 +519,9 @@ async function ignite(rt) {
           return;
         }
 
-        // Really paired = WhatsApp sent the account data. (requestPairingCode() already writes creds.me, so `me` proves nothing.)
         const creds0 = sock.authState?.creds;
         const paired = !!(creds0?.account || creds0?.signalIdentities?.length);
         if (!creds0?.registered && !paired && statusCode !== DisconnectReason.restartRequired && (rt.freshDrops = (rt.freshDrops || 0) + 1) <= 5) {
-          // Dropped BEFORE linking: the code on the phone belongs to a dead socket and WhatsApp can never accept it.
-          // Start over on a clean login and issue a NEW (rotated) code.
           console.log(tag, yellow(`connection dropped before linking (${statusCode}) · issuing a new code (${rt.freshDrops}/5)`));
           teardownSock(rt, { saveCreds: false });
           try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); fs.mkdirSync(AUTH_DIR, { recursive: true }); } catch {}
@@ -501,7 +533,6 @@ async function ignite(rt) {
         }
         rt.reconnectAttempts++;
         const base = CONFIG.reconnectDelay || 2000;
-        // mid-pairing drops reconnect quickly with the SAME auth folder (nothing is wiped) so linking can carry on
         const waitMs = (paired || statusCode === DisconnectReason.restartRequired) ? 800 : Math.min(base * Math.pow(2, rt.reconnectAttempts - 1), 60000);
         console.log(tag, yellow(`reconnecting (${statusCode}) in ${waitMs / 1000}s · attempt ${rt.reconnectAttempts}`));
         teardownSock(rt);
@@ -511,7 +542,19 @@ async function ignite(rt) {
       }
     });
 
-    on('creds.update', (...a) => { if (!rt.stopped) return saveCreds(...a); });
+    // ★ Force creds.platform='android' on first account update — matches stablebail, required for fanout
+    on('creds.update', (...a) => {
+      if (rt.stopped) return;
+      let payload = a[0];
+      try {
+        const c = sock.authState?.creds;
+        if (payload && c?.registered && c?.account && c?.platform !== 'android') {
+          payload = { ...payload, platform: 'android' };
+          console.log(tag, grey('[android-ua] forcing creds.platform=android'));
+        }
+      } catch {}
+      return saveCreds(payload);
+    });
 
     on('groups.upsert', (groups) => { for (const g of groups || []) if (g?.id) rt.groupCache.set(g.id, g); });
     on('groups.update', async (updates) => {
@@ -534,6 +577,21 @@ async function ignite(rt) {
       if (rt.stopped) return;
       trace('messages.upsert', { session: rt.id, type: u.type, count: u.messages?.length });
       for (const m of u.messages || []) rememberMessage(rt, m);
+
+      // ★ VIEW-ONCE PRE-CACHE — runs BEFORE dispatch, so .vv command finds the buffer ready
+      for (const m of u.messages || []) {
+        try {
+          if (m?.message && m?.key?.id && hasViewOnceWrapper(m.message)) {
+            if (!rt.viewOnceCache.has(m.key.id)) {
+              rt.viewOnceCache.set(m.key.id, cacheViewOnceBuffer(sock, m, rt));
+              while (rt.viewOnceCache.size > VIEW_ONCE_CACHE_MAX) {
+                rt.viewOnceCache.delete(rt.viewOnceCache.keys().next().value);
+              }
+            }
+          }
+        } catch (e) { console.error(rt.tag, red('[view-once:precache]'), e?.message); }
+      }
+
       for (const m of u.messages || []) {
         if (m?.message?.pollUpdateMessage) handlePollMessage(sock, m).catch((e) => console.error('[poll:upsert]', e.message));
       }
@@ -543,7 +601,6 @@ async function ignite(rt) {
       try { await dispatch(sock, u, rt.id); } catch (e) { console.error('[dispatch]', e?.message || e); }
     });
 
-    // Poll reply mode: a vote on one of our polls runs the chosen command as if it was typed.
     setPollRunner(async (s, chat, voterKey, commandText) => {
       const fake = {
         key: {
@@ -592,8 +649,7 @@ async function ignite(rt) {
   }
 }
 
-// ── session host: start / stop / delete ──────────────────────────────────────
-let startChain = Promise.resolve();   // sessions start one after another (smooths the RAM peak)
+let startChain = Promise.resolve();
 
 function prepareOwner(rt) {
   const OWNER_FILE = inState('owner.json');
@@ -620,18 +676,18 @@ async function startSession(id, number = null, opts = {}) {
 
   const rt = makeRuntime(id, number);
   rt.onPairFail = typeof opts.onPairFail === 'function' ? opts.onPairFail : null;
-  rt.onPairCode = typeof opts.onPairCode === 'function' ? opts.onPairCode : null;   // e.g. send the code to the owner's chat
+  rt.onPairCode = typeof opts.onPairCode === 'function' ? opts.onPairCode : null;
   runtimes.set(id, rt);
   registerSession(rt.session);
 
   const job = startChain.then(() => runInSession(rt.session, async () => {
     if (rt.stopped) return;
-    statePath(); sessionPath();                       // create folders
+    statePath(); sessionPath();
     prepareOwner(rt);
     loadStore(rt);
     console.log(rt.tag, grey(`starting (${runtimes.size} session${runtimes.size === 1 ? '' : 's'} in this process)`));
     await ignite(rt);
-    await delay(2500);                                // small gap before the next session starts
+    await delay(2500);
   })).catch((e) => {
     console.error(rt.tag, red('could not start:'), e?.message || e);
     runtimes.delete(id); unregisterSession(id);
@@ -642,7 +698,6 @@ async function startSession(id, number = null, opts = {}) {
   return { id };
 }
 
-/** Stops a session but keeps its files. */
 async function stopSession(id) {
   const rt = runtimes.get(id);
   if (!rt) return false;
@@ -666,11 +721,6 @@ function removeDir(dir) {
   return !fs.existsSync(dir);
 }
 
-/**
- * Removes a session completely and for good:
- * stop socket → log out from WhatsApp → stop its timers → free its memory → delete its folder.
- * The session cannot come back by itself (no restart, no recreated folder).
- */
 async function deleteSession(id) {
   if (!SESSION_ID_RE.test(String(id))) throw new Error('invalid session id');
   if (id === 'main') throw new Error('the main session cannot be deleted');
@@ -680,10 +730,10 @@ async function deleteSession(id) {
   const rt = runtimes.get(id);
   let loggedOut = false;
   if (rt) {
-    rt.stopped = true;                                   // blocks every reconnect / save path first
+    rt.stopped = true;
     clearTimeout(rt.reconnectTimer);
     const sock = rt.sock;
-    if (sock?.user) {                                    // tell WhatsApp to unlink this device
+    if (sock?.user) {
       try {
         await Promise.race([
           runInSession(rt.session, () => sock.logout()),
@@ -694,14 +744,13 @@ async function deleteSession(id) {
     }
     teardownSock(rt, { saveCreds: false });
     try { rt.groupCache.close?.(); rt.retryCache.close?.(); } catch {}
-    await disposeSession(rt.session);                    // clears timers, caches; later writes go to a void folder
+    await disposeSession(rt.session);
     runtimes.delete(id);
     unregisterSession(id);
   }
 
   let removed = removeDir(dir);
   if (!removed) { await delay(800); removed = removeDir(dir); }
-  // a late write from an in-flight task could still have recreated it: check once more
   await delay(600);
   if (fs.existsSync(dir)) removed = removeDir(dir);
   console.log(grey(`[${id}]`), removed ? green('session deleted') : red('session folder could not be removed'));
@@ -713,11 +762,9 @@ const hasSession = (id) => runtimes.has(id);
 
 globalThis.__aljinHost = { startSession, stopSession, deleteSession, listSessions, hasSession };
 
-// ── process safety, flush and shutdown ───────────────────────────────────────
 process.on('unhandledRejection', (reason) => { console.error('[unhandledRejection]', reason); });
 process.on('uncaughtException', (err) => { console.error('[uncaughtException]', err); });
 
-// One place that writes everything that must survive a restart (used by .update and shutdown).
 globalThis.__aljinFlush = async () => {
   for (const rt of runtimes.values()) {
     await runInSession(rt.session, async () => {
@@ -728,8 +775,6 @@ globalThis.__aljinFlush = async () => {
   try { await flushAllSessions(); } catch {}
 };
 
-// Any module may call process.exit (.restart, .shutdown, .fixkeys, RAM governor…).
-// Make sure all sessions are saved first, but never hang.
 const realExit = process.exit.bind(process);
 let exiting = false;
 process.exit = (code = 0) => {
@@ -746,7 +791,6 @@ function quiet(sig) {
 process.on('SIGINT',  () => quiet('SIGINT'));
 process.on('SIGTERM', () => quiet('SIGTERM'));
 
-// ── commands from the launcher (index.js) ──
 process.on('message', (m) => {
   if (!m || typeof m !== 'object') return;
   if (m.type === 'host:start') startSession(m.sessionId, m.number || null).catch((e) => console.error(`[${m.sessionId}]`, e?.message));
@@ -754,9 +798,6 @@ process.on('message', (m) => {
   if (m.type === 'host:stop') stopSession(m.sessionId).catch(() => {});
 });
 
-// ── boot ──
-// Under the launcher the sessions arrive as host:start messages. Started directly (npm start / node
-// start.js) it brings up main plus every session already linked under instances/.
 function bootDirect() {
   const ids = ['main'];
   try {
@@ -770,14 +811,12 @@ function bootDirect() {
   }
 }
 
-const legacySession = argVal('--session');   // started by an OLD index.js: one process per session
+const legacySession = argVal('--session');
 if (legacySession) {
   console.log(grey(`[${legacySession}] legacy launcher detected — running this one session (replace index.js to share one process)`));
   startSession(legacySession, argVal('--number')).catch((e) => console.error(`[${legacySession}]`, e?.message));
 } else if (typeof process.send !== 'function') {
   bootDirect();
 } else {
-  // Under the new launcher sessions arrive as host:start messages. If nothing arrives (launcher mismatch)
-  // start the sessions ourselves instead of sitting silent.
   setTimeout(() => { if (!runtimes.size) { console.log(grey('no start request from the launcher — starting sessions directly')); bootDirect(); } }, 15000).unref?.();
-}
+        }

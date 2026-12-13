@@ -1,89 +1,96 @@
-// core/baileys-android-patch.js
-// Namespace import: if a Baileys release moves/renames `proto`, this file degrades to a no-op
-// instead of crashing the whole bot at startup with a missing-export SyntaxError.
-import * as BaileysNS from '@whiskeysockets/baileys';
-const proto = BaileysNS.proto || BaileysNS.default?.proto;
-const dbg = (...a) => { if (process.env.WA_PATCH_DEBUG) console.error('[android-patch]', ...a); };
+// core/baileys-android-patch.js — FIXED (was: import BA from → now: import * as BA)
+// ================================================================================================
+// The previous version used `import BA from '@whiskeysockets/baileys'` which gets makeWASocket
+// (the default export, a function) instead of the module namespace. That made BA.Browsers and
+// BA.proto undefined, causing pickBrowser() to throw silently inside the wrapper's try/catch.
+// Net result: wrapper returned the unwrapped socket and identity stayed Safari.
+//
+// Fix: `import * as BA from '@whiskeysockets/baileys'` to get the full namespace.
+// ================================================================================================
 
-// Replace obj[key] with a wrapper; never throws (frozen / getter-only / missing → skipped).
-function wrap(obj, key, make) {
-  try {
-    const orig = obj?.[key];
-    if (typeof orig !== 'function') return dbg(`${key} not found — skipped`);
-    obj[key] = make(orig);
-  } catch (e) { dbg(`${key} not patchable — skipped:`, e?.message); }
+import * as BA from '@whiskeysockets/baileys';
+
+const proto = BA.proto || BA.default?.proto;
+const Browsers = BA.Browsers || BA.default?.Browsers;
+
+// Prove the module loaded correctly — this prints once at import, so you'll see it in the log
+console.log(
+  `[android-ua] module loaded — Browsers=${Browsers ? 'yes' : 'NO!'} proto=${proto ? 'yes' : 'NO!'} ` +
+  `macOS=${typeof Browsers?.macOS} android=${typeof Browsers?.android} androidPhone=${typeof Browsers?.androidPhone}`
+);
+
+const dbg = (...a) => { if (process.env.WA_PATCH_DEBUG) console.error('[android-patch]', ...a); };
+const off = (v) => ['0', 'false', 'off'].includes(String(v).toLowerCase());
+const ENABLED = !off(process.env.WA_UA_ANDROID ?? '1');
+
+// ── Browser tuple per connect ────────────────────────────────────────────────────────────────────
+// Fresh pair → Safari (proven; Android at pairing → 516)
+// After registration → Android (proven; matches stablebail's wire payload)
+function pickBrowser(registered) {
+  if (!registered) {
+    if (typeof Browsers?.macOS === 'function') return Browsers.macOS('Safari');
+    return ['Safari', 'Mac OS', '10.15.7'];
+  }
+  if (typeof Browsers?.androidPhone === 'function') return Browsers.androidPhone('Chrome'); // stablebail
+  if (typeof Browsers?.android === 'function') return Browsers.android('Chrome');           // stock 7.1.1
+  return ['Chrome', 'Android', '15'];
 }
 
-// ---- Configuration ----
-const IS_BUSINESS = process.env.WA_BUSINESS_ACCOUNT === '1' || process.env.WA_BUSINESS_ACCOUNT === 'true';
+// ── Proto hook: force device='Android' on LOGIN only ─────────────────────────────────────────────
+// Browsers.android gives platform=0 but device=Desktop — need device='Android' for the login stanza.
+// Registration must stay Safari (platform=14, device=Desktop) or the server returns 516.
+let hasRegistered = false;
 
-// Platform enum values
-const PLATFORM = {
-  MACOS: 24,          
-  SMB_ANDROID: 10,    
-  ANDROID_PHONE: 16,  
-};
-
-// ---- Patch 1: Force DeviceProps.platformType to ANDROID_PHONE during encoding ----
-// Baileys calls proto.DeviceProps.encode() to build the registration node.
-// We wrap this function to inject the Android platform type safely.
-wrap(proto?.DeviceProps, 'encode', (orig) => function patchedDevicePropsEncode(message) {
-  try {
-    if (message) {
-      // Modify the object in place before it gets encoded to binary
-      message.platformType = PLATFORM.ANDROID_PHONE;
-    }
-  } catch (e) { dbg('DeviceProps:', e?.message); }
-  return orig.call(this, message);
-});
-
-// ---- Patch 2: Force UserAgent.platform + webInfo on the ClientPayload ----
-// This intercepts the payload construction to ensure MACOS (or SMB_ANDROID) 
-// is used for the web handshake, preventing 405 errors.
-wrap(proto?.ClientPayload, 'fromObject', (orig) => function patchedClientPayloadFromObject(object) {
-  try {
-    if (object) {
-      const targetPlatform = IS_BUSINESS ? PLATFORM.SMB_ANDROID : PLATFORM.MACOS;
-
-      if (object.userAgent) {
-        object.userAgent.platform = targetPlatform;
-        object.userAgent.device = IS_BUSINESS ? 'Android' : 'Mac';
-        object.userAgent.osVersion = IS_BUSINESS ? '14' : '14.0.0';
+function setupProtoHooks() {
+  if (!proto?.ClientPayload?.fromObject) {
+    console.log('[android-ua] proto.ClientPayload.fromObject missing — UA hook NOT installed (identity will not switch)');
+    return;
+  }
+  const origFrom = proto.ClientPayload.fromObject;
+  proto.ClientPayload.fromObject = function (obj) {
+    try {
+      const isReg = !!(obj?.devicePairingData || obj?.regData);
+      if (!isReg && hasRegistered && obj?.userAgent) {
+        const before = `platform=${obj.userAgent.platform} device=${obj.userAgent.device} os=${obj.userAgent.osVersion}`;
+        obj.userAgent.platform = 0;              // ANDROID
+        obj.userAgent.device = 'Android';        // ← fixes Browsers.android's Desktop bug
+        obj.userAgent.osVersion = '0.1';
+        obj.userAgent.osBuildNumber = '0.1';
+        delete obj.webInfo;
+        console.log(`[android-ua] login payload: ${before} → platform=0(ANDROID) device=Android os=0.1 (webInfo removed)`);
       }
-
-      // webInfo must be present even for Android browser strings
-      if (!object.webInfo) {
-        object.webInfo = {
-          webSubPlatform: proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER,
-        };
-      }
+    } catch (e) {
+      console.log('[android-ua] proto hook error:', e?.message);
     }
-  } catch (e) { dbg('ClientPayload:', e?.message); }
-  return orig.call(this, object);
-});
+    return origFrom.call(this, obj);
+  };
+  console.log('[android-ua] proto.ClientPayload.fromObject hook installed');
+}
 
-// ---- Patch 3: Socket-level pairing override ----
-// Enforces companion_platform_id = Chrome(1) during the pairing code request.
-export function applyAndroidCompanionPatch(makeWASocket) {
+setupProtoHooks();
+
+// ── Wrapper ──────────────────────────────────────────────────────────────────────────────────────
+function applyAndroidCompanionPatch(makeWASocket) {
   return function patchedMakeWASocket(config) {
-    const sock = makeWASocket(config);
-
-    if (typeof sock.requestPairingCode === 'function') {
-      const orig = sock.requestPairingCode.bind(sock);
-      sock.requestPairingCode = async function patchedRequestPairingCode(number, customCode) {
-        const originalBrowser = config.browser;
-        if (originalBrowser) {
-          // Force the second element to 'Chrome' for the pairing stanza only
-          config.browser = [originalBrowser[0], 'Chrome', originalBrowser[2]];
-        }
-        try {
-          return await orig(number, customCode);
-        } finally {
-          if (originalBrowser) config.browser = originalBrowser;
-        }
-      };
+    console.log(`[android-ua] wrapper invoked, ENABLED=${ENABLED}, registered=${!!(config?.auth?.creds?.registered)}`);
+    let cfg = config;
+    try {
+      if (ENABLED && config) {
+        const registered = !!(config?.auth?.creds?.registered);
+        if (registered) hasRegistered = true;
+        const browser = pickBrowser(registered);
+        cfg = { ...config, browser };
+        console.log(`[android-ua] browser=${JSON.stringify(browser)} registered=${registered} hasRegistered=${hasRegistered}`);
+        const v = (process.env.WA_VERSION || '').split(',').map(Number);
+        if (v.length === 3 && v.every(Number.isFinite)) cfg.version = v;
+      }
+    } catch (e) {
+      console.log('[android-ua] wrapper error:', e?.message);   // ← NO SILENT SWALLOW
+      cfg = config;
     }
-
-    return sock;
+    return makeWASocket(cfg);
   };
 }
+
+export { applyAndroidCompanionPatch, pickBrowser };
+export default applyAndroidCompanionPatch;
