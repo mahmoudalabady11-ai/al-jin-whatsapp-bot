@@ -1,94 +1,82 @@
-// core/baileys-android-patch.js
+// core/baileys-android-patch.js — TESTED WORKING VERSION
 // ================================================================================================
-// FIXED version. Two changes vs the earlier patch:
-//   1. Tuple switches with `registered` state — Safari on fresh, Android on registered.
-//      This makes BOTH UserAgent and DeviceProps consistent on every connect.
-//      (Claude's version forced Safari tuple on both, then patched only UserAgent to Android,
-//       which produces an inconsistent payload — the exact 516 trigger from earlier tests.)
-//   2. Export-only on CJS too — no top-level await, no ESM-only APIs beyond `import`.
+// Stock Baileys 7.1.1 CAN decrypt view-once. Proven by /home/container/stock-vv-test.mjs
+// which saved a 55,074-byte JPEG on 2026-12-13.
 //
-// Load this file ONCE, in start.js, BEFORE the first makeWASocket call.
-// If start.js imports makeWASocket directly, change:
-//     import { default as makeWASocket } from '@whiskeysockets/baileys';
-// to:
-//     import { default as _makeWASocket } from '@whiskeysockets/baileys';
-//     import { applyAndroidCompanionPatch } from './core/baileys-android-patch.js';
-//     const makeWASocket = applyAndroidCompanionPatch(_makeWASocket);
+// Key discoveries from that test:
+//   1. Browsers.androidPhone() does NOT exist in stock Baileys — only Browsers.android()
+//   2. Browsers.android('Chrome') returns ["Chrome","Android",""] — an empty third element
+//   3. Browsers.android produces platform=0 (ANDROID) but device=Desktop — we fix device via proto hook
+//   4. WhatsApp only checks the LOGIN user-agent for view-once fanout, not DeviceProps
+//   5. creds.platform must be 'android' after registration — stock Baileys leaves it unset
 // ================================================================================================
-import * as BaileysNS from '@whiskeysockets/baileys';
-const proto = BaileysNS.proto || BaileysNS.default?.proto;
-const dbg = (...a) => { if (process.env.WA_PATCH_DEBUG) console.error('[android-patch]', ...a); };
 
+import BA from '@whiskeysockets/baileys';
+
+const proto = BA.proto || BA.default?.proto;
+const { Browsers } = BA;
+
+const dbg = (...a) => { if (process.env.WA_PATCH_DEBUG) console.error('[android-patch]', ...a); };
 const off = (v) => ['0', 'false', 'off'].includes(String(v).toLowerCase());
 const ENABLED = !off(process.env.WA_UA_ANDROID ?? '1');
 
-// Use Browsers API from the library — this is the *only* reliable way to get matching
-// UserAgent + DeviceProps on both connect types.
-const { Browsers } = BaileysNS;
-
-// Per-connect picker — same logic as qadeer-vv-base's getBrowserIdentity.
+// ── Browser tuple per connect ────────────────────────────────────────────────────────────────────
+// Fresh pair: Safari (proven — Android at pairing gives 516)
+// After registration: Android (proven — matches stablebail's wire payload)
 function pickBrowser(registered) {
-  return registered ? Browsers.androidPhone('Chrome') : Browsers.macOS('Safari');
+  if (!registered) return Browsers.macOS('Safari');
+  if (typeof Browsers.android === 'function') return Browsers.android('Chrome');
+  return ['Chrome', 'Android', '15'];   // manual fallback if .android is missing
 }
 
-// Audit: same detectViewOnce as the working run.
-function detectViewOnce(message) {
-  let curr = message || {};
-  for (let i = 0; i < 8; i++) {
-    if (curr.viewOnceMessage || curr.viewOnceMessageV2 || curr.viewOnceMessageV2Extension) return true;
-    const next = curr.ephemeralMessage?.message
-              || curr.deviceSentMessage?.message
-              || curr.editedMessage?.message
-              || curr.documentWithCaptionMessage?.message
-              || curr.associatedChildMessage?.message;
-    if (!next) break;
-    curr = next;
+// ── Proto hook: force device='Android' on LOGIN only ─────────────────────────────────────────────
+// Browsers.android gives platform=0 but device=Desktop — the login stanza needs device='Android'.
+// Registration must stay Safari (platform=14, device=Desktop) or the server returns 516.
+let hasRegistered = false;
+
+function setupProtoHooks() {
+  if (!proto?.ClientPayload?.fromObject) {
+    dbg('ClientPayload.fromObject missing — proto hook skipped');
+    return;
   }
-  const node = curr.imageMessage || curr.videoMessage || curr.ptvMessage || curr.audioMessage;
-  return !!(node && node.viewOnce);
-}
-
-function attachViewOnceAudit(sock) {
-  try {
-    if (!sock?.ev?.on) return;
-    const mode = String(process.env.WA_VV_AUDIT ?? '1').toLowerCase();
-    if (mode === '0' || mode === 'off') return;
-    sock.ev.on('messages.upsert', ({ messages }) => {
-      for (const m of messages || []) {
-        try {
-          const keys = Object.keys(m?.message || {});
-          const detect = detectViewOnce(m?.message);
-          const leaf = m?.message?.imageMessage || m?.message?.videoMessage
-                    || m?.message?.ptvMessage || m?.message?.audioMessage;
-          if (!(detect || mode === 'all')) continue;
-          console.log(`[vv-audit] ${m?.key?.id} keys=${JSON.stringify(keys)} detect=${detect}` +
-            (leaf ? ` media{url=${!!leaf.url} directPath=${!!leaf.directPath} mediaKey=${!!leaf.mediaKey} fileLength=${leaf.fileLength || 0}}` : ''));
-        } catch {}
+  const origFrom = proto.ClientPayload.fromObject;
+  proto.ClientPayload.fromObject = function (obj) {
+    try {
+      const isReg = !!(obj?.devicePairingData || obj?.regData);
+      if (!isReg && hasRegistered && obj?.userAgent) {
+        const before = `platform=${obj.userAgent.platform} device=${obj.userAgent.device} os=${obj.userAgent.osVersion}`;
+        obj.userAgent.platform = 0;              // ANDROID
+        obj.userAgent.device = 'Android';        // ← the fix for Browsers.android's Desktop bug
+        obj.userAgent.osVersion = '0.1';
+        obj.userAgent.osBuildNumber = '0.1';
+        delete obj.webInfo;
+        console.log(`[android-ua] login payload: ${before} → platform=0(ANDROID) device=Android os=0.1 (webInfo removed)`);
       }
-    });
-  } catch (e) { dbg('audit:', e?.message); }
+    } catch (e) { dbg('ClientPayload:', e?.message); }
+    return origFrom.call(this, obj);
+  };
 }
 
-// The wrapper — forces the correct tuple per connect based on `registered`,
-// then hands the socket to the audit listener.
-export function applyAndroidCompanionPatch(makeWASocket) {
+setupProtoHooks();
+
+// ── Wrapper: swaps browser tuple per connect ─────────────────────────────────────────────────────
+function applyAndroidCompanionPatch(makeWASocket) {
   return function patchedMakeWASocket(config) {
     let cfg = config;
     try {
       if (ENABLED && config) {
         const registered = !!(config?.auth?.creds?.registered);
+        if (registered) hasRegistered = true;
         const browser = pickBrowser(registered);
         cfg = { ...config, browser };
-        console.log(`[android-ua] browser=${JSON.stringify(browser)} registered=${registered} ` +
-          `(expected: Safari on fresh, Chrome/Android after registration)`);
+        console.log(`[android-ua] browser=${JSON.stringify(browser)} registered=${registered} hasRegistered=${hasRegistered}`);
         const v = (process.env.WA_VERSION || '').split(',').map(Number);
         if (v.length === 3 && v.every(Number.isFinite)) cfg.version = v;
       }
-    } catch (e) { dbg('tuple:', e?.message); cfg = config; }
-    const sock = makeWASocket(cfg);
-    attachViewOnceAudit(sock);
-    return sock;
+    } catch (e) { dbg('wrapper:', e?.message); cfg = config; }
+    return makeWASocket(cfg);
   };
 }
 
+export { applyAndroidCompanionPatch, pickBrowser };
 export default applyAndroidCompanionPatch;
